@@ -1,0 +1,164 @@
+name: TuBot H2VD 5.2 Parallel CPU Matrix Render (1080p50 CRF 14)
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Unique job ID matching Release tag h2vd-<job_id>"
+        required: true
+        type: string
+      start_frame:
+        description: "Start frame (inclusive, default 0)"
+        required: false
+        default: "0"
+        type: string
+      end_frame:
+        description: "End frame (exclusive)"
+        required: true
+        type: string
+      workers:
+        description: "Number of parallel 4-vCPU runners (1-20)"
+        required: false
+        default: "8"
+        type: string
+      batch:
+        description: "Frames per internal worker batch (memory cap)"
+        required: false
+        default: "32"
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  plan_slices:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - name: Compute parallel H2VD frame slices
+        id: plan
+        run: |
+          python3 - << 'PYEOF'
+          import json, math, os
+          s0 = max(0, int("${{ inputs.start_frame }}"))
+          e0 = max(s0 + 1, int("${{ inputs.end_frame }}"))
+          total = e0 - s0
+          workers = max(1, min(20, int("${{ inputs.workers }}")))
+          workers = min(workers, max(1, math.ceil(total / 25)))
+          base = total // workers
+          rem = total % workers
+          items = []
+          cur = s0
+          for i in range(workers):
+              sz = base + (1 if i < rem else 0)
+              if sz <= 0:
+                  continue
+              ef = min(e0, cur + sz)
+              items.append({"idx": f"{i:02d}", "sf": str(cur), "ef": str(ef)})
+              cur = ef
+          matrix_json = json.dumps({"include": items})
+          print("Matrix:", matrix_json)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"matrix={matrix_json}\n")
+          PYEOF
+
+  render_chunk:
+    needs: plan_slices
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      max-parallel: 20
+      matrix: ${{ fromJson(needs.plan_slices.outputs.matrix) }}
+    steps:
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Ensure FFmpeg
+        run: |
+          which ffmpeg >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
+
+      - name: Download H2VD bundle.zip from Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p /tmp/h2vd_job
+          gh release download "h2vd-${{ inputs.job_id }}" -R "${{ github.repository }}" -p "bundle.zip" -D /tmp/h2vd_job --clobber
+          unzip -q /tmp/h2vd_job/bundle.zip -d /tmp/h2vd_job/work
+
+      - name: Cache @napi-rs/canvas node_modules
+        id: cache-nm
+        uses: actions/cache@v4
+        with:
+          path: /tmp/h2vd_job/work/kit/node_modules
+          key: tubot-h2vd-nm-v1-${{ hashFiles('/tmp/h2vd_job/work/kit/package-lock.json') }}
+
+      - name: Install @napi-rs/canvas (cached after run 1)
+        if: steps.cache-nm.outputs.cache-hit != 'true'
+        working-directory: /tmp/h2vd_job/work/kit
+        run: npm ci --no-audit --no-fund --loglevel=error
+
+      - name: Render H2VD chunk ${{ matrix.idx }} (frames ${{ matrix.sf }}..${{ matrix.ef }})
+        run: |
+          OUT="/tmp/h2vd_job/chunk_${{ matrix.idx }}.mp4"
+          python3 /tmp/h2vd_job/work/kit/episode.py /tmp/h2vd_job/work/project \
+            --start "${{ matrix.sf }}" \
+            --end "${{ matrix.ef }}" \
+            --batch "${{ inputs.batch }}" \
+            --output "$OUT"
+          EXP=$(( ${{ matrix.ef }} - ${{ matrix.sf }} ))
+          GOT=$(ffprobe -v error -select_streams v:0 -show_entries stream=nb_frames -of default=nk=1:nw=1 "$OUT")
+          echo "Chunk ${{ matrix.idx }} rendered frames: $GOT (expected $EXP)"
+          if [ -z "$GOT" ] || [ "$GOT" -ne "$EXP" ]; then
+            echo "ERROR: Chunk frame count mismatch!"
+            exit 1
+          fi
+
+      - name: Upload chunk ${{ matrix.idx }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: h2vd-chunk-${{ inputs.job_id }}-${{ matrix.idx }}
+          path: /tmp/h2vd_job/chunk_${{ matrix.idx }}.mp4
+          retention-days: 1
+
+  stitch_and_publish:
+    needs: render_chunk
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all H2VD rendered chunks
+        uses: actions/download-artifact@v4
+        with:
+          pattern: h2vd-chunk-${{ inputs.job_id }}-*
+          merge-multiple: true
+          path: /tmp/h2vd_chunks
+
+      - name: Lossless stream-copy concat -> video_only.mp4 & upload to Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          which ffmpeg >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
+          ls -lh /tmp/h2vd_chunks
+          python3 - << 'PYEOF'
+          import glob, subprocess
+          files = sorted(glob.glob("/tmp/h2vd_chunks/chunk_*.mp4"))
+          assert files, "No chunks downloaded!"
+          with open("/tmp/concat_list.txt", "w", encoding="utf-8") as fh:
+              for f in files:
+                  fh.write(f"file '{f}'\n")
+          subprocess.run([
+              "ffmpeg", "-y", "-loglevel", "error",
+              "-f", "concat", "-safe", "0", "-i", "/tmp/concat_list.txt",
+              "-c:v", "copy", "-movflags", "+faststart", "/tmp/video_only.mp4"
+          ], check=True)
+          PYEOF
+          EXP=$(( ${{ inputs.end_frame }} - ${{ inputs.start_frame }} ))
+          GOT=$(ffprobe -v error -select_streams v:0 -show_entries stream=nb_frames -of default=nk=1:nw=1 /tmp/video_only.mp4)
+          echo "Final stitched frames: $GOT (expected $EXP)"
+          if [ -z "$GOT" ] || [ "$GOT" -ne "$EXP" ]; then
+            echo "ERROR: Final frame count mismatch!"
+            exit 1
+          fi
+          gh release upload "h2vd-${{ inputs.job_id }}" -R "${{ github.repository }}" /tmp/video_only.mp4 --clobber
